@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union, Literal
@@ -42,6 +43,38 @@ from ckanext.chat.bot.utils import (
 
 
 log = logger.bind(module=__name__)
+
+
+def _setup_tracing() -> None:
+    """Optional call-chain tracing of agent runs, model requests and tool calls.
+
+    Uses logfire in local-only mode (nothing is sent to logfire.dev). Enabled by
+    ckanext.chat.trace_agents = true; when unset it follows the DEBUG env var.
+    httpx is deliberately NOT instrumented with capture_all (it would log API keys).
+    """
+    flag = str(toolkit.config.get("ckanext.chat.trace_agents", "")).strip()
+    enabled = toolkit.asbool(flag) if flag else os.environ.get("DEBUG", "false").lower() == "true"
+    if not enabled:
+        return
+    try:
+        import logfire
+
+        logfire.configure(
+            send_to_logfire=False,
+            service_name="ckanext-chat",
+            inspect_arguments=False,
+            # stderr: stdout is block-buffered without a TTY, so spans would show up late
+            console=logfire.ConsoleOptions(
+                output=sys.stderr, colors="never", verbose=True, min_log_level="info"
+            ),
+        )
+        logfire.instrument_pydantic_ai()
+        log.info("agent call-chain tracing enabled (logfire, local console only)")
+    except Exception as exc:  # tracing must never break the chat
+        log.warning(f"could not enable agent tracing: {exc}")
+
+
+_setup_tracing()
 
 # --------------------- Configuration Constants ---------------------
 
@@ -1478,7 +1511,7 @@ async def literature_search(
             continue
             
         except Exception as e:
-            log.error(f"literature_search unexpected error on attempt {attempt+1}: error_type={type(e).__name__}, error={str(e)[:200]}")
+            log.opt(exception=True).error(f"literature_search unexpected error on attempt {attempt+1}: error_type={type(e).__name__}, error={str(e)[:200]}")
             if attempt == 2:
                 raise RuntimeError(f"All literature_search retries failed: {type(e).__name__}: {str(e)}")
             continue
@@ -1562,6 +1595,7 @@ async def literature_analyse(
     hint_text = _format_slice_hints(hint_slices, doc.length)
     if hint_text:
         prompt += hint_text
+    log.info(f"literature_analyse hints: {hint_text.strip()[:300] if hint_text else 'none'}")
     
     try:
         r = await asyncio.wait_for(

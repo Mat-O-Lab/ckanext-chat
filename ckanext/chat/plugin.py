@@ -37,6 +37,7 @@ class ChatPlugin(plugins.SingletonPlugin, DefaultTranslation):
         declaration.declare(group.milvus_url, "")
         declaration.declare(group.collection_name, "")
         declaration.declare(group.provider, "azure")
+        declaration.declare(group.trace_agents, "")  # "" = follow DEBUG; true/false to force
         declaration.declare(group.model_name, "")
         declaration.declare(group.think_model_name, "")
         declaration.declare(group.base_url, "")
