@@ -540,6 +540,7 @@ front_agent_prompt = (
     "- Each result is ONE document (source); several matching passages of the same source are still one document. Say how many distinct documents were found; never imply more (no 'several documents' for one source)\n"
     "- Search results contain NO document text: only title, description and matching positions. Never describe what a document says or found based on a search result alone, and never invent document titles or topics\n"
     "- Link each document with its title as link text pointing to its view_url (the readable markdown view): [Document title](view_url); use the raw source url only if view_url is missing\n"
+    "- view_url is ONLY for links in your answer. To read a document (literature_analyse, read_passage) pass its source url, never the view_url\n"
     "- If the user wants details, evidence or numbers, call literature_analyse for the best document (once, all sub-questions together) so you can cite exact passages\n"
     "- If literature_search reports that document search is unavailable, say so plainly (do not invent results): start the answer with one sentence that document (vector) search is currently unavailable and that what follows comes from a CKAN metadata search only. You can still find datasets and documents with ckan_run (package_search) and read a specific document with literature_analyse\n\n"
     
@@ -1214,8 +1215,8 @@ def run_action(ctx: RunContext[Deps], action_name: str, parameters: Dict) -> Any
         }
 
 def extract_resource_uuid(input_string: str) -> str:
-    # Regulärer Ausdruck für UUID zwischen 'resource/' und '/download'
-    pattern = r'resource/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})/download'
+    # UUID after 'resource/' in any CKAN resource url: .../download/<file>, .../markdown, .../highlight/<s>/<e>
+    pattern = r'resource/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})(?:/|$)'
     match = re.search(pattern, input_string)
     
     if match:
