@@ -4,28 +4,42 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - uses: actions/setup-python@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - name: Install requirements
         run: pip install flake8 pycodestyle
       - name: Check syntax
         run: flake8 . --count --select=E901,E999,F821,F822,F823 --show-source --statistics --exclude ckan
+
+  audit:
+    name: pip-audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Audit runtime requirements for known vulnerabilities
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt
 
   test:
     needs: lint
     strategy:
       matrix:
         include:
+          - ckan-version: "2.12"
+            ckan-image: "ckan/ckan-dev:2.12"
+            solr-image: "2.12-solr9-spatial"
           - ckan-version: "2.11"
             ckan-image: "ckan/ckan-dev:2.11-py3.10"
             solr-image: "2.11-solr9-spatial"
-            harvester-version: 'master'
           - ckan-version: "2.10"
             ckan-image: "ckan/ckan-dev:2.10-py3.10"
             solr-image: "2.10-solr9-spatial"
-            harvester-version: 'master'
       fail-fast: false
 
     name: CKAN ${{ matrix.ckan-version }}, Solr ${{ matrix.solr-image }}
@@ -53,7 +67,9 @@ jobs:
       CKAN_REDIS_URL: redis://redis:6379/1
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0  # required for setuptools-scm
     - name: Install requirements
       run: |
         pip install -r requirements.txt
@@ -67,9 +83,8 @@ jobs:
       run: |
         ckan -c test.ini db init
     - name: Run tests
-      run: pytest --ckan-ini=test.ini --cov=ckanext.chat --disable-warnings ckanext/chat || ([ $? = 5 ] && exit 0 || exit $?)
+      run: pytest --ckan-ini=test.ini --cov=ckanext.chat --cov-report=xml --disable-warnings ckanext/chat || ([ $? = 5 ] && exit 0 || exit $?)
     - name: Upload coverage report to codecov
-      uses: codecov/codecov-action@v1
+      uses: codecov/codecov-action@v4
       with:
-        file: ./coverage.xml--cov=ckanext.chat
-
+        files: ./coverage.xml
