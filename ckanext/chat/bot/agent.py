@@ -364,7 +364,8 @@ class LitResult(BaseModel):
     authors: str = ""
     string_slices: Optional[list[StringSlice]]
     source: Optional[HttpUrl] = None
-    #view_url: Optional[list[HttpUrl]] = None
+    # rendered markdown view of the document (set by literature_search, not by the model)
+    view_url: Optional[str] = None
 
 
 class LitSearchResult(BaseModel):
@@ -1494,6 +1495,24 @@ async def rag_search(
 
 
 
+def markdown_view_url(source_url: str) -> Optional[str]:
+    """Link to the rendered markdown view of the document behind a source/download URL.
+
+    A document-level link (no highlight range), better for readers than the raw file URL.
+    """
+    res_uuid = extract_resource_uuid(source_url or "")
+    pkg_uuid = extract_dataset_uuid(source_url or "")
+    if not (res_uuid and pkg_uuid):
+        return None
+    route = get_ckan_url_patterns("markdown_view.markdown")
+    if not isinstance(route, RouteModel):  # an error message string
+        return None
+    return route.build_url(
+        base_url=toolkit.config.get("ckan.site_url"),
+        fill={"pkg_id": pkg_uuid, "id": res_uuid},
+    )
+
+
 @agent.tool
 @research_agent.tool
 async def literature_search(
@@ -1538,6 +1557,8 @@ async def literature_search(
                     f"tokens=[request:{usage.request_tokens}, response:{usage.response_tokens}, total:{usage.total_tokens}], "
                     f"duration_ms={duration_ms:.0f}")
             
+            for lit_result in r.output.results or []:
+                lit_result.view_url = markdown_view_url(str(lit_result.source)) if lit_result.source else None
             return r.output.model_dump_json()
             
         except asyncio.TimeoutError:
