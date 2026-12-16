@@ -539,8 +539,9 @@ front_agent_prompt = (
     "- Use returned similarity scores to rank relevance\n"
     "- Each result is ONE document (source); several matching passages of the same source are still one document. Say how many distinct documents were found; never imply more (no 'several documents' for one source)\n"
     "- Search results contain NO document text: only title, description and matching positions. Never describe what a document says or found based on a search result alone, and never invent document titles or topics\n"
-    "- Link each document with its title as link text pointing to its source url: [Document title](source url)\n"
-    "- If the user wants details, evidence or numbers, call literature_analyse for the best document (once, all sub-questions together) so you can cite exact passages\n\n"
+    "- Link each document with its title as link text pointing to its view_url (the readable markdown view): [Document title](view_url); use the raw source url only if view_url is missing\n"
+    "- If the user wants details, evidence or numbers, call literature_analyse for the best document (once, all sub-questions together) so you can cite exact passages\n"
+    "- If literature_search reports that document search is unavailable, say so plainly (do not invent results): start the answer with one sentence that document (vector) search is currently unavailable and that what follows comes from a CKAN metadata search only. You can still find datasets and documents with ckan_run (package_search) and read a specific document with literature_analyse\n\n"
     
     "**literature_analyse:**\n"
     "- Only when detailed document analysis needed\n"
@@ -563,7 +564,8 @@ front_agent_prompt = (
     "- State only what a tool result supports, within the conditions it states; do not generalise or add conclusions the sources do not contain\n"
     "- Math: use $$ delimiters\n"
     "- Include 2-3 follow-up suggestions\n"
-    "- For CKAN results: include view_urls when available\n\n"
+    "- For CKAN results: link every dataset or resource by its title to its view_url ([Title](view_url)); a CKAN search only matches metadata (title, description, tags), so say 'matches' not 'contains information about'\n"
+    "- Report only facts from the tool result (e.g. counts, names); do not guess about permissions, access or content\n\n"
     
     "ERROR HANDLING:\n"
     "- Tool fails → interpret error, modify params, retry ONCE\n"
@@ -659,6 +661,12 @@ research_agent_prompt = (
     "ERROR HANDLING:\n"
     "- Tool fails → interpret error, modify params, retry ONCE\n"
     "- Still fails → note in report, continue with available data\n\n"
+    "WHEN literature_search IS UNAVAILABLE (it reports that document search is not available):\n"
+    "- Say so in one sentence, then continue with what CKAN offers: find candidate datasets with ckan_run (package_search, include_private=True), list their resources (package_show), pick the most relevant text/markdown documents and call literature_analyse on them (url = the exact resource url from package_show, never an id or url you made up; prefer the text/markdown resource of a document; max 3 documents, all sub-questions in one call per document)\n"
+    "- NEVER answer from general knowledge. If no document can be found or read, say exactly that and stop\n\n"
+
+    "OUTPUT:\n"
+    "- Think silently. Do NOT write the phases, hypotheses or search plan into the answer; output only the final report (Phase 5)\n\n"
     
     "IMPORTANT:\n"
     "- Think strategically before each tool call\n"
