@@ -2,7 +2,7 @@ pydantic-ai-slim[openai,logfire]>=1.107.0,<2.0
 openai
 logfire[httpx]
 nest_asyncio
-pymilvus==2.5.5
+pymilvus>=2.5.5,<2.6
 tiktoken
 regex
 aiofiles

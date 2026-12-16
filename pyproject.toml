@@ -26,7 +26,7 @@ dependencies = [
     "openai",
     "logfire[httpx]",
     "nest_asyncio",
-    "pymilvus==2.5.5",
+    "pymilvus>=2.5.5,<2.6",
     "tiktoken",
     "regex",
     "aiofiles",
