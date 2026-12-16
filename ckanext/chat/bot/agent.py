@@ -335,6 +335,8 @@ class VectorMeta(BaseModel):
     # private: Optional[str] = None
     resource_id: Optional[str] = None
     source: Optional[HttpUrl] = None
+    title: Optional[str] = None
+    description: Optional[str] = None
     #view_url: Optional[list[HttpUrl]] = None
 
 
@@ -396,7 +398,8 @@ rag_prompt = (
     "- Calculate average similarity per source\n"
     "- Rank sources by: similarity + diversity\n"
     "- Create one LitResult per unique source\n"
-    "- Fill string_slices with start/end from RagHit.entity\n\n"
+    "- Fill string_slices with start/end from RagHit.entity\n"
+    "- Use RagHit.entity.title as the title (it is stored with the vector)\n\n"
     
     "Step 4: Quality check\n"
     "- Count distinct sources found\n"
@@ -407,7 +410,7 @@ rag_prompt = (
     
     "Step 5: Format citations\n"
     "- Each source: [Author/Title](source_url)\n"
-    "- Add relevance summary (2-3 sentences)\n"
+    "- summary: ONLY from the entity.description field. You have NOT read the document, so never describe its contents, methods or findings; leave summary empty if there is no description\n"
     "- Include similarity score if available\n\n"
     
     "IMPORTANT:\n"
@@ -520,7 +523,11 @@ front_agent_prompt = (
     "- ALWAYS rephrase user query for better semantic matching\n"
     "- Returns LitSearchResult with sources and citations\n"
     "- If results insufficient: try ONE more time with broader query\n"
-    "- Use returned similarity scores to rank relevance\n\n"
+    "- Use returned similarity scores to rank relevance\n"
+    "- Each result is ONE document (source); several matching passages of the same source are still one document. Say how many distinct documents were found; never imply more (no 'several documents' for one source)\n"
+    "- Search results contain NO document text: only title, description and matching positions. Never describe what a document says or found based on a search result alone, and never invent document titles or topics\n"
+    "- Link each document with its title as link text pointing to its source url: [Document title](source url)\n"
+    "- If the user wants details, evidence or numbers, call literature_analyse for the best document (once, all sub-questions together) so you can cite exact passages\n\n"
     
     "**literature_analyse:**\n"
     "- Only when detailed document analysis needed\n"
@@ -532,7 +539,9 @@ front_agent_prompt = (
     
     "RESPONSE FORMAT:\n"
     "- Write clear, direct answer synthesizing tool results\n"
-    "- Citations: [short description of the passage](full url) - NO numbered refs like [1] and no generic link text like 'source'\n"
+    "- Citations: [short description of the passage](full url) - NO numbered refs like [1]\n"
+    "- Link text always says what the link shows (a document title or a passage description); NEVER 'here', 'read more', 'learn more', 'explore further' or 'source'\n"
+    "- State only what a tool result supports, within the conditions it states; do not generalise or add conclusions the sources do not contain\n"
     "- Math: use $$ delimiters\n"
     "- Include 2-3 follow-up suggestions\n"
     "- For CKAN results: include view_urls when available\n\n"
