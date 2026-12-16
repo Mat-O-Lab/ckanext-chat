@@ -549,6 +549,12 @@ front_agent_prompt = (
     "- Returns text_slices with highlight URLs\n"
     "- Each URL is a complete https:// link ending in /highlight/<start>/<end>; always use the full URL exactly as returned, never only the /highlight/... part\n"
     "- NEVER modify returned URLs\n\n"
+
+    "**read_passage:**\n"
+    "- Reads one short passage by character range (max ~4000 chars) and returns it with a highlight url\n"
+    "- Use it only when you already know where to read (e.g. string_slices of a literature_search result) and need just that passage\n"
+    "- If you do not know where the answer is in a document, use literature_analyse instead\n"
+    "- doc_url must be the exact url from a tool result, never a constructed id or url\n\n"
     
     "RESPONSE FORMAT:\n"
     "- Write clear, direct answer synthesizing tool results\n"
@@ -631,6 +637,7 @@ research_agent_prompt = (
     "TOOL USAGE:\n"
     "**literature_search:** Rephrase query, max 3 calls\n"
     "**literature_analyse:** Extract precise evidence, max 5 calls\n"
+    "**read_passage:** one short passage by character range when you already know where to read; if not, use literature_analyse\n"
     "**CKAN data:** Use ckan_run for CKAN queries. It handles MCP integration automatically. Max 2 calls.\n"
     "  Always use package_search (not package_list), always include_private=True.\n\n"
     
@@ -1217,9 +1224,8 @@ def extract_dataset_uuid(input_string: str) -> str:
     else:
         return None
 
-@agent.tool_plain
-@research_agent.tool_plain
-#@rag_agent.tool_plain
+# Internal helper (used by literature_analyse and read_passage); NOT a tool: handing agents whole
+# documents is what literature_analyse is for.
 async def get_resource_file_contents(
     resource_url: str,
     ssl_verify: bool = None,
@@ -1285,7 +1291,35 @@ async def get_resource_file_contents(
         return resource
 
     except Exception as e:
-        raise RuntimeError(f"Failed to download and add TextResource: {e}")
+        # Recoverable for the agent (it may have guessed the id/url): tell it what to do instead
+        # of failing the whole answer. Internal callers catch Exception and report it as a tool error.
+        raise ModelRetry(
+            f"Could not read the document at {resource_url}: {e}. Use the exact download url of an "
+            "existing resource as returned by package_show (never construct resource ids or urls). "
+            "If there is no suitable resource, say so."
+        )
+
+@agent.tool_plain
+@research_agent.tool_plain
+async def read_passage(doc_url: str, start: int, end: int) -> TextSlice:
+    """
+    Read ONE short passage of a document by character range (at most a few thousand characters),
+    for example a range from the string_slices of a literature_search result. Returns the text
+    and a highlight url to cite. Use it ONLY when you already know where to read; if you do not
+    know where the answer is, call literature_analyse instead.
+
+    Args:
+        doc_url: Exact url of the document as returned by a tool (never a made-up id or url)
+        start: First character of the passage
+        end: End of the passage (exclusive)
+    """
+    if start < 0 or end <= start:
+        raise ModelRetry("start must be >= 0 and end must be greater than start")
+    doc = await get_resource_file_contents(resource_url=doc_url)  # raises ModelRetry if unreadable
+    if start >= doc.length:
+        raise ModelRetry(f"The document has only {doc.length} characters; start is beyond its end")
+    return doc.extract_substring(offset=start, length=min(end - start, MAX_PRECISE_SLICE_CHARS))
+
 
 @doc_agent.tool
 async def get_text_slice(ctx: RunContext[TextResource], offset: int, length: int)->TextSlice:
