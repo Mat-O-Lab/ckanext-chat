@@ -14,18 +14,20 @@ license = {text = "AGPL"}
 classifiers = [
     "Development Status :: 4 - Beta",
     "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.14",
 ]
 keywords = ["CKAN", "AI", "CHAT", "ASSISTANT"]
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 dependencies = [
     "pydantic-ai-slim[openai,logfire]>=1.107.0,<2.0",
     "openai",
     "logfire[httpx]",
-    "nest_asyncio",
+    "httpx",
+    "requests",
     "pymilvus>=2.5.5,<2.6",
     "tiktoken",
     "regex",
