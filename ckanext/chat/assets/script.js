@@ -1,6 +1,18 @@
 ckan.module("chat-module", function ($, _) {
   "use strict";
   _ = _ || window._; // use underscore if available
+
+  // CKAN >= 2.10 enforces CSRF on POST; raw jQuery calls do not send the token
+  // (only ckan.sandbox().client does), so add it for requests to chat/ask.
+  var csrfField = $("meta[name=csrf_field_name]").attr("content");
+  var csrfToken = csrfField ? $("meta[name=" + csrfField + "]").attr("content") : null;
+  if (csrfToken) {
+    $.ajaxPrefilter(function (options, originalOptions, jqXHR) {
+      if (options.url && options.url.indexOf("chat/ask") !== -1) {
+        jqXHR.setRequestHeader("X-CSRFToken", csrfToken);
+      }
+    });
+  }
   var timeline = [];
 
   // Private helper: Render Markdown and sanitize output
