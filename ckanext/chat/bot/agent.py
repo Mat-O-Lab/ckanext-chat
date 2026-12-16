@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union, Literal
 
 import aiofiles
 import aiohttp
+import httpx
 import ckan.model as CKANmodel
 import ckan.plugins as plugins
 import ckan.plugins.toolkit as toolkit
@@ -129,6 +130,20 @@ app = Flask(__name__)
 # --------------------- Model & Agent Setup ---------------------
 
 
+def _model_http_client() -> httpx.AsyncClient:
+    """HTTP client for the LLM provider that never keeps idle connections.
+
+    Every chat request runs in its own event loop, which is closed afterwards. A pooled
+    keep-alive connection would stay bound to that closed loop, and the next request
+    fails with "RuntimeError: Event loop is closed" when httpcore tries to close it.
+    Without keep-alive each connection is opened and closed inside one request.
+    """
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout=600, connect=5),
+        limits=httpx.Limits(max_keepalive_connections=0),
+    )
+
+
 def build_model(model_name: str = None) -> OpenAIChatModel:
     provider_type = toolkit.config.get("ckanext.chat.provider", "azure")
     name = model_name or toolkit.config.get("ckanext.chat.model_name") or toolkit.config.get("ckanext.chat.deployment", "gpt-4o-mini")
@@ -141,10 +156,11 @@ def build_model(model_name: str = None) -> OpenAIChatModel:
             azure_endpoint=base_url,
             api_version=api_version,
             api_key=api_key,
+            http_client=_model_http_client(),
         )
     elif provider_type == "openai":
         from pydantic_ai.providers.openai import OpenAIProvider
-        provider = OpenAIProvider(base_url=base_url, api_key=api_key)
+        provider = OpenAIProvider(base_url=base_url, api_key=api_key, http_client=_model_http_client())
     else:
         raise ValueError(f"Unknown provider: {provider_type!r}. Use 'azure' or 'openai'.")
 
