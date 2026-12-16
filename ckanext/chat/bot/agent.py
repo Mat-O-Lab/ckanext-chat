@@ -86,6 +86,9 @@ class AgentConfig:
 # Global config instance
 config = AgentConfig.from_config()
 
+# Max Milvus search rounds per rag_search call (guards against endless loops)
+MAX_RAG_SEARCH_ROUNDS = 5
+
 # --------------------- Helper Functions ---------------------
 
 app = Flask(__name__)
@@ -141,10 +144,17 @@ embedding_api = toolkit.config.get("ckanext.chat.embedding_api", "")
 vector_dim = None
 if milvus_url:
     milvus_client = MilvusClient(uri=milvus_url)
+    collection_info = None
     if milvus_client:
-        collection_info = milvus_client.describe_collection(
-            collection_name=collection_name
-        )
+        try:
+            collection_info = milvus_client.describe_collection(
+                collection_name=collection_name
+            )
+        except Exception as exc:  # collection not created yet (e.g. fresh Milvus)
+            log.warning(
+                f"Milvus collection '{collection_name}' not available yet: {exc}"
+            )
+    if collection_info:
         vector_field = None
         for entry in collection_info["fields"]:
             if "params" in entry.keys() and "dim" in entry["params"].keys():
@@ -159,29 +169,24 @@ if milvus_url:
             vector_dim = None
             log.debug("No vector field found in the collection schema.")
     else:
-        log.debug("Milvus client not initialized.")
+        log.debug("No Milvus collection info available (collection missing or client not initialized).")
 else:
     milvus_client = None
 
-# Global aiohttp session for connection pooling
-_global_http_session: Optional[aiohttp.ClientSession] = None
-
 def get_http_session() -> aiohttp.ClientSession:
-    """Get or create global aiohttp session for connection pooling"""
-    global _global_http_session
-    if _global_http_session is None or _global_http_session.closed:
-        # Create session with optimized settings
-        connector = aiohttp.TCPConnector(
-            limit=100,  # Max connections
-            limit_per_host=10,  # Max connections per host
-            ttl_dns_cache=300,  # DNS cache for 5 minutes
-        )
-        timeout = aiohttp.ClientTimeout(total=120, connect=10)
-        _global_http_session = aiohttp.ClientSession(
-            connector=connector,
-            timeout=timeout,
-        )
-    return _global_http_session
+    """Create an aiohttp session for ONE request.
+
+    Not cached globally: every chat request runs in its own event loop (and thread),
+    and an aiohttp session is bound to the loop that created it. The caller
+    (views._agent_worker) closes it when the request is done.
+    """
+    connector = aiohttp.TCPConnector(
+        limit=100,  # Max connections
+        limit_per_host=10,  # Max connections per host
+        ttl_dns_cache=300,  # DNS cache for 5 minutes
+    )
+    timeout = aiohttp.ClientTimeout(total=120, connect=10)
+    return aiohttp.ClientSession(connector=connector, timeout=timeout)
 
 @dataclass
 class Deps:
@@ -197,6 +202,9 @@ class Deps:
     vector_dim: int = vector_dim
     http_session: aiohttp.ClientSession = field(default_factory=get_http_session)
     #file: Optional[TextResource] = None
+    # Per-request state to avoid repeating searches that cannot find anything new
+    seen_chunk_ids: set = field(default_factory=set)
+    dup_searches: int = 0  # consecutive searches that returned only already-seen chunks
 
 @dataclass
 class StringSlice:
@@ -460,6 +468,7 @@ front_agent_prompt = (
     
     "**literature_analyse:**\n"
     "- Only when detailed document analysis needed\n"
+    "- If a literature_search result for the same source has string_slices, pass them as hint_slices (optional; omit if there is no such result)\n"
     "- Returns text_slices with highlight URLs\n"
     "- Each URL format: /highlight/<start>/<end>\n"
     "- NEVER modify returned URLs\n\n"
@@ -1347,30 +1356,57 @@ async def rag_search(
         )
         num_results = 0
         hits = []
-        filter_ids = []
-        while num_results < limit:
-            log.debug(f"{search_query} filtered by: {filter_ids}")
+        found_sources = []  # raw source strings already found; later rounds skip them entirely
+        # Goal: hits from up to `limit` DISTINCT sources. Each further round excludes the
+        # sources already found (not just their chunks), so a store with fewer sources than
+        # `limit` ends after the first round instead of digging through the same document.
+        # Bounded as a safety net.
+        for _round in range(MAX_RAG_SEARCH_ROUNDS):
+            if num_results >= limit:
+                break
+            log.debug(f"{search_query} excluding {len(found_sources)} already found sources")
             search_res = ctx.deps.milvus_client.search(
                 collection_name=ctx.deps.collection_name,
                 data=query_vectors,
                 search_params={"metric_type": "COSINE", "params": {"level": 1}},
                 limit=6,
-                filter_params={"ids": filter_ids} if filter_ids else None,
-                filter="id not in {ids}" if filter_ids else None,
+                filter_params={"sources": found_sources} if found_sources else None,
+                filter="source not in {sources}" if found_sources else None,
                 output_fields=list(VectorMeta.__fields__.keys()),
                 consistency_level="Bounded",
             )
+            new_hits = []
+            round_sources = set()
             if search_res:
                 for i in range(len(query_vectors)):
-                    hit = [RagHit(**item) for item in search_res[i]]
-                    hits += hit
-                    filter_ids += list(set(hit.id for hit in hits))
-                    # log.debug(hits)
-                distinct_sources = list(set(hit.entity.source for hit in hits))
-                num_results = len(distinct_sources)
-                log.debug(
-                    f"Rag search for:{search_query} with limit: {limit} returned {num_results} results."
-                )
+                    for item in search_res[i]:
+                        new_hits.append(RagHit(**item))
+                        raw_source = (item.get("entity") or {}).get("source")
+                        if raw_source:
+                            round_sources.add(raw_source)
+            if not new_hits or not (round_sources - set(found_sources)):
+                # nothing (new) left in the store for this query
+                break
+            hits += new_hits
+            found_sources += sorted(round_sources - set(found_sources))
+            num_results = len(set(h.entity.source for h in hits))
+            log.debug(
+                f"Rag search for:{search_query} with limit: {limit} returned {num_results} results."
+            )
+        returned_ids = {h.id for h in hits}
+        if returned_ids and returned_ids <= ctx.deps.seen_chunk_ids:
+            ctx.deps.dup_searches += 1
+            log.info(
+                f"rag_search: only already-seen chunks returned ({len(returned_ids)}), "
+                f"duplicate search #{ctx.deps.dup_searches}"
+            )
+            return (
+                "No new results: this query only matched chunks that were already returned "
+                "in this conversation turn. The store has no additional matching sources. "
+                "Do not search again; answer with the results you already have."
+            )
+        ctx.deps.dup_searches = 0
+        ctx.deps.seen_chunk_ids |= returned_ids
         return hits
         
 
@@ -1385,6 +1421,13 @@ async def literature_search(
 ) -> list[str]:
     start_time = datetime.now(timezone.utc)
     log.info(f"literature_search starting: query='{search_question[:100]}...', num_results={num_results}")
+    if ctx.deps.dup_searches >= 2:
+        log.info("literature_search skipped: previous searches found nothing new")
+        return json.dumps({
+            "answer": "",
+            "error": ["No new results available: repeated searches only matched sources "
+                      "that were already returned. Answer with the results you already have."],
+        })
     
     for attempt in range(config.MAX_RETRIES_LITERATURE_SEARCH):
         try:
@@ -1443,9 +1486,47 @@ async def literature_search(
     # Should not reach here, but just in case
     raise RuntimeError("All literature_search retries exhausted")
 
+MAX_HINT_RANGES = 5
+MAX_HINT_RANGE_CHARS = 12000  # larger ranges (e.g. very big chunks) say too little to be a useful hint
+
+
+def _format_slice_hints(hint_slices, doc_length: int) -> str:
+    """Build an optional prompt hint from vector-search slices; "" if none are usable."""
+    ranges = []
+    for sl in hint_slices or []:
+        start, end = getattr(sl, "start", None), getattr(sl, "end", None)
+        if start is None or end is None or not (0 <= start < end <= max(doc_length, end)):
+            continue
+        if end - start > MAX_HINT_RANGE_CHARS:
+            continue
+        ranges.append((start, end))
+    ranges.sort()
+    merged = []
+    for start, end in ranges:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    merged = merged[:MAX_HINT_RANGES]
+    if not merged:
+        return ""
+    listing = ", ".join(f"{a}-{b}" for a, b in merged)
+    return (
+        "**Hint (optional):** a vector search matched these character ranges of the document: "
+        f"{listing}. Still scan the beginning for a table of contents first, then read these "
+        "ranges with get_text_slice(offset, length) and verify them. They may be incomplete or "
+        "off-topic; the answer can lie elsewhere.\n\n"
+    )
+
+
 @agent.tool_plain
 @research_agent.tool_plain
-async def literature_analyse(doc: TextResource, question: str, ssl_verify: bool = None) -> list[str]:
+async def literature_analyse(
+    doc: TextResource,
+    question: str,
+    ssl_verify: bool = None,
+    hint_slices: Optional[list[StringSlice]] = None,
+) -> list[str]:
     """
     Analyze a document to answer a question.
     
@@ -1453,6 +1534,9 @@ async def literature_analyse(doc: TextResource, question: str, ssl_verify: bool 
         doc: TextResource with document URL
         question: Question to answer
         ssl_verify: Whether to verify SSL certificates. Defaults to config value.
+        hint_slices: OPTIONAL character ranges (start/end) of this document that a
+            vector search found relevant (string_slices of a literature_search result
+            for this same source). Only a hint; omit when there is no such result.
     
     Returns:
         JSON string with analysis results
@@ -1475,6 +1559,9 @@ async def literature_analyse(doc: TextResource, question: str, ssl_verify: bool 
         f"Analyze the provided TextResource to determine whether it contains an answer to the question below.\n\n"
         f"**Question:** {question}\n\n"
     )
+    hint_text = _format_slice_hints(hint_slices, doc.length)
+    if hint_text:
+        prompt += hint_text
     
     try:
         r = await asyncio.wait_for(

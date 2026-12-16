@@ -177,12 +177,16 @@ async def _agent_worker(prompt: str, history: str, user_id: str, research: bool 
         UsageLimits(request_limit=6, total_tokens_limit=config.MAX_TOKENS_FRONT_AGENT)
     )
 
-    r = await active_agent.run(
-        user_prompt=prompt,
-        message_history=msg_history,
-        deps=deps,
-        usage_limits=limits,
-    )
+    try:
+        r = await active_agent.run(
+            user_prompt=prompt,
+            message_history=msg_history,
+            deps=deps,
+            usage_limits=limits,
+        )
+    finally:
+        # the session belongs to this request's event loop; close it before the loop ends
+        await deps.http_session.close()
 
     log.debug(f"Worker done, result type: {type(r)}")
     await _logger.complete()
