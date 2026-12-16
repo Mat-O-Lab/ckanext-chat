@@ -30,6 +30,12 @@ User --> Chat UI (/chat)  --> front_agent / research_agent
 - **rag_agent** -- vector search over Milvus for literature retrieval
 - **doc_agent** -- targeted document section extraction and analysis
 
+**Permissions:** CKAN operations (`ckan_run`) run with the logged-in user's rights. Documents are
+read from storage and found through a vector store that holds every embedded document, so both
+paths check CKAN's own `resource_show` authorization for the requesting user: search hits the user
+may not read are dropped, and `literature_analyse` / `read_passage` refuse such documents.
+Search results only ever list documents the vector search really returned for that user.
+
 ## ckanext-mcp Integration
 
 When [ckanext-mcp](https://github.com/Mat-O-Lab/ckanext-mcp) is installed and loaded, the data fetch layer

@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import time
+from urllib.parse import unquote
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union, Literal
@@ -266,10 +267,43 @@ class Deps:
     analyse_runs: dict = field(default_factory=dict)
     # resource_id -> {(start, end)} chunk ranges found by rag_search, used as analyse hints
     slices_by_resource: dict = field(default_factory=dict)
+    # resource_id -> may the requesting user read it (CKAN authorization, cached per request)
+    resource_access: dict = field(default_factory=dict)
+    # resources the vector search really returned for this user (anything else in a result is invented)
+    found_resource_ids: set = field(default_factory=set)
 
     def __post_init__(self):
         if self.vector_dim is None:
             self.vector_dim = get_vector_dim(self.milvus_client, self.collection_name)
+
+def user_can_read_resource(deps: "Deps", resource_id: str) -> bool:
+    """May the requesting user read this resource? Uses CKAN's own authorization (resource_show).
+
+    The chat reads files from storage and searches a vector store that holds all documents, so
+    without this check every logged-in user could see private documents. Fails closed.
+    """
+    if resource_id in deps.resource_access:
+        return deps.resource_access[resource_id]
+    try:
+        toolkit.check_access("resource_show", {"user": deps.user_id}, {"id": resource_id})
+        allowed = True
+    except (toolkit.NotAuthorized, toolkit.ObjectNotFound):
+        allowed = False
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        log.warning(f"authorization check failed for resource {resource_id}: {str(exc)[:120]}")
+        allowed = False
+    deps.resource_access[resource_id] = allowed
+    return allowed
+
+
+def document_access_denied(deps: "Deps", doc_url: str) -> bool:
+    """True if doc_url is a document of this CKAN that the requesting user may NOT read."""
+    site_url = toolkit.config.get("ckan.site_url") or ""
+    resource_id = extract_resource_uuid(doc_url or "")
+    if not (resource_id and site_url and site_url in doc_url):
+        return False  # not a CKAN resource: fetched over HTTP like any external url
+    return not user_can_read_resource(deps, resource_id)
+
 
 @dataclass
 class StringSlice:
@@ -1308,9 +1342,9 @@ async def get_resource_file_contents(
             "If there is no suitable resource, say so."
         )
 
-@agent.tool_plain
-@research_agent.tool_plain
-async def read_passage(doc_url: str, start: int, end: int) -> TextSlice:
+@agent.tool
+@research_agent.tool
+async def read_passage(ctx: RunContext[Deps], doc_url: str, start: int, end: int) -> TextSlice:
     """
     Read ONE short passage of a document by character range (at most a few thousand characters),
     for example a range from the string_slices of a literature_search result. Returns the text
@@ -1324,6 +1358,8 @@ async def read_passage(doc_url: str, start: int, end: int) -> TextSlice:
     """
     if start < 0 or end <= start:
         raise ModelRetry("start must be >= 0 and end must be greater than start")
+    if document_access_denied(ctx.deps, doc_url):
+        raise ModelRetry("The current user has no access to this document. Do not retry; tell the user.")
     doc = await get_resource_file_contents(resource_url=doc_url)  # raises ModelRetry if unreadable
     if start >= doc.length:
         raise ModelRetry(f"The document has only {doc.length} characters; start is beyond its end")
@@ -1499,15 +1535,21 @@ async def rag_search(
             if search_res:
                 for i in range(len(query_vectors)):
                     for item in search_res[i]:
-                        new_hits.append(RagHit(**item))
-                        raw_source = (item.get("entity") or {}).get("source")
+                        entity = item.get("entity") or {}
+                        raw_source = entity.get("source")
                         if raw_source:
                             round_sources.add(raw_source)
-            if not new_hits or not (round_sources - set(found_sources)):
+                        resource_id = entity.get("resource_id")
+                        if not resource_id or not user_can_read_resource(ctx.deps, resource_id):
+                            continue  # not visible to the requesting user
+                        new_hits.append(RagHit(**item))
+            fresh_sources = round_sources - set(found_sources)
+            if not fresh_sources:
                 # nothing (new) left in the store for this query
                 break
             hits += new_hits
-            found_sources += sorted(round_sources - set(found_sources))
+            # also exclude sources the user may not read, so later rounds can find readable ones
+            found_sources += sorted(fresh_sources)
             num_results = len(set(h.entity.source for h in hits))
             log.debug(
                 f"Rag search for:{search_query} with limit: {limit} returned {num_results} results."
@@ -1527,6 +1569,8 @@ async def rag_search(
         ctx.deps.dup_searches = 0
         ctx.deps.seen_chunk_ids |= returned_ids
         for h in hits:
+            if h.entity.resource_id:
+                ctx.deps.found_resource_ids.add(h.entity.resource_id)
             if h.entity.resource_id and h.entity.start is not None and h.entity.end is not None:
                 ctx.deps.slices_by_resource.setdefault(h.entity.resource_id, set()).add(
                     (h.entity.start, h.entity.end)
@@ -1536,6 +1580,29 @@ async def rag_search(
 
 
 
+
+
+def clean_search_results(deps: "Deps", results: list) -> list:
+    """Keep only results the vector search really returned; merge duplicates; fill empty titles.
+
+    The rag agent writes the result list itself, and with no hits it invents documents (e.g.
+    https://example.com/...). Each result must point to a resource found by rag_search for this user.
+    """
+    kept: dict = {}
+    for res in results or []:
+        resource_id = extract_resource_uuid(str(res.source)) if res.source else None
+        if not resource_id or resource_id not in deps.found_resource_ids:
+            continue  # not returned by the search: invented
+        if resource_id in kept:  # same document listed twice: merge its slices
+            known = {(sl.start, sl.end) for sl in kept[resource_id].string_slices or []}
+            for sl in res.string_slices or []:
+                if (sl.start, sl.end) not in known:
+                    kept[resource_id].string_slices = (kept[resource_id].string_slices or []) + [sl]
+            continue
+        if not (res.title or "").strip():
+            res.title = unquote(str(res.source).rsplit("/", 1)[-1])  # file name beats "Untitled"
+        kept[resource_id] = res
+    return list(kept.values())
 
 
 def markdown_view_url(source_url: str) -> Optional[str]:
@@ -1600,7 +1667,13 @@ async def literature_search(
                     f"tokens=[request:{usage.request_tokens}, response:{usage.response_tokens}, total:{usage.total_tokens}], "
                     f"duration_ms={duration_ms:.0f}")
             
-            for lit_result in r.output.results or []:
+            r.output.results = clean_search_results(ctx.deps, r.output.results)
+            if not r.output.results:
+                r.output.answer = (
+                    "No matching documents were found (or none that the current user may read). "
+                    "Do not invent documents; say that nothing was found."
+                )
+            for lit_result in r.output.results:
                 lit_result.view_url = markdown_view_url(str(lit_result.source)) if lit_result.source else None
             return r.output.model_dump_json()
             
@@ -1796,6 +1869,10 @@ async def literature_analyse(
         JSON string with analysis results
     """
     key = str(doc.url)
+    if document_access_denied(ctx.deps, key):
+        log.warning(f"literature_analyse: access denied for user {ctx.deps.user_id}: {key[-70:]}")
+        return json.dumps({"answer": "", "source": key,
+                           "error": ["You do not have access to this document. Do not retry."]})
     previous = ctx.deps.analyse_runs.get(key)
     if previous is not None:
         previous_question, task = previous
