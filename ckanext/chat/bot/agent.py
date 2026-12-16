@@ -254,6 +254,10 @@ class Deps:
     # Per-request state to avoid repeating searches that cannot find anything new
     seen_chunk_ids: set = field(default_factory=set)
     dup_searches: int = 0  # consecutive searches that returned only already-seen chunks
+    # literature_analyse: one run per document per turn (url -> (question, asyncio.Task))
+    analyse_runs: dict = field(default_factory=dict)
+    # resource_id -> {(start, end)} chunk ranges found by rag_search, used as analyse hints
+    slices_by_resource: dict = field(default_factory=dict)
 
 @dataclass
 class StringSlice:
@@ -517,7 +521,8 @@ front_agent_prompt = (
     
     "**literature_analyse:**\n"
     "- Only when detailed document analysis needed\n"
-    "- If a literature_search result for the same source has string_slices, pass them as hint_slices (optional; omit if there is no such result)\n"
+    "- Call it ONCE per document: put all sub-questions about that document into one question (repeat calls only return the first result)\n"
+    "- hint_slices from earlier searches are added automatically; do not pass them yourself\n"
     "- Returns text_slices with highlight URLs\n"
     "- Each URL format: /highlight/<start>/<end>\n"
     "- NEVER modify returned URLs\n\n"
@@ -1456,6 +1461,11 @@ async def rag_search(
             )
         ctx.deps.dup_searches = 0
         ctx.deps.seen_chunk_ids |= returned_ids
+        for h in hits:
+            if h.entity.resource_id and h.entity.start is not None and h.entity.end is not None:
+                ctx.deps.slices_by_resource.setdefault(h.entity.resource_id, set()).add(
+                    (h.entity.start, h.entity.end)
+                )
         return hits
         
 
@@ -1568,16 +1578,14 @@ def _format_slice_hints(hint_slices, doc_length: int) -> str:
     )
 
 
-@agent.tool_plain
-@research_agent.tool_plain
-async def literature_analyse(
+async def _run_literature_analyse(
     doc: TextResource,
     question: str,
     ssl_verify: bool = None,
     hint_slices: Optional[list[StringSlice]] = None,
 ) -> list[str]:
     """
-    Analyze a document to answer a question.
+    Run the document analysis (see literature_analyse for the tool exposed to the agents).
     
     Args:
         doc: TextResource with document URL
@@ -1659,6 +1667,64 @@ async def literature_analyse(
 
 
 BLOCKED_ACTION_SUFFIXES = ("_delete", "_purge")
+
+
+
+_RESOURCE_ID_RE = re.compile(r"/resource/([0-9a-fA-F-]{36})")
+
+
+def _hints_for_doc(deps: "Deps", doc_url: str):
+    """Chunk ranges found by earlier searches in this turn for the resource behind doc_url."""
+    match = _RESOURCE_ID_RE.search(doc_url)
+    ranges = deps.slices_by_resource.get(match.group(1)) if match else None
+    return [StringSlice(start=a, end=b) for a, b in sorted(ranges)] if ranges else None
+
+
+@agent.tool
+@research_agent.tool
+async def literature_analyse(
+    ctx: RunContext[Deps],
+    doc: TextResource,
+    question: str,
+    ssl_verify: bool = None,
+    hint_slices: Optional[list[StringSlice]] = None,
+) -> list[str]:
+    """
+    Analyze ONE document to answer a question. Call it ONCE per document: put every
+    sub-question about that document into a single `question`. Repeated calls for the
+    same document in one turn return the first result instead of analysing again.
+
+    Args:
+        doc: TextResource with document URL
+        question: Question (or all sub-questions) to answer from this document
+        ssl_verify: Whether to verify SSL certificates. Defaults to config value.
+        hint_slices: Optional; filled in automatically from earlier searches if omitted.
+
+    Returns:
+        JSON string with analysis results
+    """
+    key = str(doc.url)
+    previous = ctx.deps.analyse_runs.get(key)
+    if previous is not None:
+        previous_question, task = previous
+        log.info(f"literature_analyse: document already analysed this turn, reusing result: {key[-60:]}")
+        raw = await asyncio.shield(task)
+        try:
+            data = json.loads(raw)
+            data["note"] = (
+                "This document was already analysed in this turn for the question: "
+                f"{previous_question!r}. That result is returned; do not call literature_analyse "
+                "again for this document."
+            )
+            return json.dumps(data)
+        except (TypeError, ValueError):
+            return raw
+
+    if not hint_slices:
+        hint_slices = _hints_for_doc(ctx.deps, key)
+    task = asyncio.ensure_future(_run_literature_analyse(doc, question, ssl_verify, hint_slices))
+    ctx.deps.analyse_runs[key] = (question, task)
+    return await task
 
 
 def is_action_blocked(action_name: str) -> bool:
