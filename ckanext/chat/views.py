@@ -103,10 +103,21 @@ def _validate_history(history_str: str):
     return ModelMessagesTypeAdapter.validate_python(history_list)
 
 
+def _form_flag(value) -> bool:
+    """Boolean from a form value: only a clear "true" turns it on; unset/other means off.
+
+    Form values arrive as strings, so a plain truthiness check would treat "false" as on.
+    """
+    try:
+        return toolkit.asbool(value) if value is not None else False
+    except ValueError:
+        return False
+
+
 def ask():
     user_input = request.form.get("text")
     history = request.form.get("history", "")
-    research = request.form.get("research", False)
+    research = _form_flag(request.form.get("research"))
     tkuser = toolkit.current_user
     debug = bool(strtobool(os.environ.get("DEBUG", "false")))
 
