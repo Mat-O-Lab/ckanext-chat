@@ -450,7 +450,7 @@ doc_prompt = (
     
     "Step 5: Synthesize answer\n"
     "- Write coherent response synthesizing all findings\n"
-    "- Cite every passage using: [Source Name](text_slice.url)\n"
+    "- Cite every passage with a descriptive link: [3-8 words saying what this passage shows](text_slice.url) - never a generic label such as 'Evidence' or 'source'\n"
     "- Every claim must have a citation\n"
     "- Include doc.url as source in output\n\n"
     
@@ -468,6 +468,9 @@ doc_prompt = (
     
     "IMPORTANT:\n"
     "- text_slice.url points to highlighted passages - use them for citations\n"
+    "- CITE ONLY narrow passages from precise_text_slice (a few sentences up to one paragraph). A get_text_slice result is for reading/scanning; do NOT return it as a text_slice or cite its url (a 10000-character slice is not a useful citation)\n"
+    "- One passage per claim: each key claim gets its own precise_text_slice and its own url\n"
+    "- Report only what the passage says, including its limits and conditions; do not generalise beyond it\n"
     "- Use exact substrings (10-20 chars) for start_str and end_str\n"
     "- Simulate how a skilled researcher navigates, not linear reading\n"
 )
@@ -524,12 +527,12 @@ front_agent_prompt = (
     "- Call it ONCE per document: put all sub-questions about that document into one question (repeat calls only return the first result)\n"
     "- hint_slices from earlier searches are added automatically; do not pass them yourself\n"
     "- Returns text_slices with highlight URLs\n"
-    "- Each URL format: /highlight/<start>/<end>\n"
+    "- Each URL is a complete https:// link ending in /highlight/<start>/<end>; always use the full URL exactly as returned, never only the /highlight/... part\n"
     "- NEVER modify returned URLs\n\n"
     
     "RESPONSE FORMAT:\n"
     "- Write clear, direct answer synthesizing tool results\n"
-    "- Citations: [Author Year](url) - NO numbered refs like [1]\n"
+    "- Citations: [short description of the passage](full url) - NO numbered refs like [1] and no generic link text like 'source'\n"
     "- Math: use $$ delimiters\n"
     "- Include 2-3 follow-up suggestions\n"
     "- For CKAN results: include view_urls when available\n\n"
@@ -593,9 +596,9 @@ research_agent_prompt = (
     "Format:\n"
     "1. Executive Summary (2-3 sentences)\n"
     "2. Key Findings (2-4 subsections)\n"
-    "   2.1 [Topic]: Finding + [Evidence](url)\n"
-    "   2.2 [Topic]: Finding + [Evidence](url)\n"
-    "3. Evidence Summary (list all sources)\n"
+    "   2.1 [Topic]: Finding + [short passage title](full url)\n"
+    "   2.2 [Topic]: Finding + [short passage title](full url)\n"
+    "3. Evidence Summary: one bullet per cited passage as a markdown link: - [short passage title](full highlight url) - what it shows. Link text describes THAT passage; never reuse the document title for every link. Never list bare /highlight/... paths\n"
     "4. Next Steps (2-3 suggestions)\n\n"
     
     "STRICT LIMITS:\n"
@@ -610,16 +613,18 @@ research_agent_prompt = (
     "  Always use package_search (not package_list), always include_private=True.\n\n"
     
     "CITATION FORMAT:\n"
-    "- Inline: [Author Year](highlight_url)\n"
+    "- Inline: [short passage title](full highlight url), e.g. [DIC facets and subpixel accuracy](https://.../highlight/361/1085)\n"
     "- NO numbered references [1] or [^1^]\n"
     "- Every claim must cite source\n"
-    "- Use /highlight/<start>/<end> URLs from literature_analyse\n\n"
+    "- Use the full text_slice.url returned by literature_analyse (https://.../highlight/<start>/<end>); never shorten it to /highlight/...\n\n"
     
     "QUALITY STANDARDS:\n"
     "- 5+ distinct sources minimum\n"
     "- Cross-verify quantitative data\n"
     "- Note contradictions explicitly\n"
     "- Evidence-based only, no assumptions\n"
+    "- State a claim only if a cited passage says it, and keep the scope the passage states (e.g. results valid only at low strain must not be reported as valid at large strain); do not add comparisons or conclusions the sources do not contain\n"
+    "- Next Steps are your own suggestions: label them as such, not as findings of the sources\n"
     "- Never modify returned URLs\n\n"
     
     "ERROR HANDLING:\n"
