@@ -535,7 +535,7 @@ def truncate_by_depth(data, max_depth, current_depth=0, placeholder="..."):
     return data
 
 
-def smart_truncate_response(response: Any, max_tokens: int = 1500) -> Dict[str, Any]:
+def _smart_truncate_core(response: Any, max_tokens: int = 1500) -> Dict[str, Any]:
     """
     Intelligently truncate CKAN response based on structure and size.
     
@@ -640,6 +640,53 @@ def smart_truncate_response(response: Any, max_tokens: int = 1500) -> Dict[str, 
             'estimated_tokens': new_tokens,
             'original_tokens': estimated_tokens
         }
+
+
+
+MAX_RESOURCES_SHOWN = 25
+
+
+def _resource_summary(resources: list) -> list:
+    """Compact resource list (id, name, format, url) so agents can pick a real resource url.
+
+    Depth truncation replaces the whole resources list with "..." for big datasets, and the
+    model then invents ids/urls. Readable documents (markdown, text) come first.
+    """
+    def rank(res: dict) -> int:
+        fmt = str(res.get("format") or "").lower()
+        if fmt in ("text/markdown", "markdown", "md"):
+            return 0  # readable by literature_analyse
+        if fmt in ("txt", "text/plain"):
+            return 1
+        if fmt == "pdf":
+            return 2  # binary: not readable as text
+        return 3
+
+    ordered = sorted((r for r in resources if isinstance(r, dict)), key=rank)  # stable
+    summary = [
+        {
+            "id": r.get("id"),
+            "name": str(r.get("name") or "")[:80],
+            "format": r.get("format"),
+            "url": r.get("url"),
+        }
+        for r in ordered[:MAX_RESOURCES_SHOWN]
+    ]
+    if len(ordered) > MAX_RESOURCES_SHOWN:
+        summary.append({"note": f"{len(ordered) - MAX_RESOURCES_SHOWN} more resources not shown"})
+    return summary
+
+
+def smart_truncate_response(response: Any, max_tokens: int = 1500) -> Dict[str, Any]:
+    """Truncate a CKAN response (see _smart_truncate_core), but keep a dataset's resource list."""
+    result = _smart_truncate_core(response, max_tokens)
+    if (
+        isinstance(response, dict)
+        and isinstance(response.get("resources"), list)
+        and isinstance(result.get("data"), dict)
+    ):
+        result["data"]["resources"] = _resource_summary(response["resources"])
+    return result
 
 
 def unpack_lazy_json(obj):
