@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union, Literal
@@ -190,37 +191,44 @@ embedding_model = toolkit.config.get(
 )
 embedding_api = toolkit.config.get("ckanext.chat.embedding_api", "")
 
-vector_dim = None
-if milvus_url:
-    milvus_client = MilvusClient(uri=milvus_url)
-    collection_info = None
-    if milvus_client:
-        try:
-            collection_info = milvus_client.describe_collection(
-                collection_name=collection_name
-            )
-        except Exception as exc:  # collection not created yet (e.g. fresh Milvus)
-            log.warning(
-                f"Milvus collection '{collection_name}' not available yet: {exc}"
-            )
-    if collection_info:
-        vector_field = None
-        for entry in collection_info["fields"]:
-            if "params" in entry.keys() and "dim" in entry["params"].keys():
-                vector_field = entry
-                break
-        if vector_field:
-            vector_dim = vector_field["params"]["dim"]
-            field_name = vector_field["name"]
-            log.debug(f"Found vector field: {field_name}")
-            log.debug(f"Vector dimension is: {vector_dim}")
-        else:
-            vector_dim = None
-            log.debug("No vector field found in the collection schema.")
-    else:
-        log.debug("No Milvus collection info available (collection missing or client not initialized).")
-else:
-    milvus_client = None
+# Milvus is optional and checked per request (never at import): CKAN must start, and the
+# chat must keep working, when Milvus is not configured, not up yet or down.
+_MILVUS_CONNECT_TIMEOUT = 3  # seconds
+_MILVUS_RETRY_AFTER = 30  # seconds to skip connection attempts after a failure
+_milvus_down_until = 0.0
+
+
+def get_milvus_client() -> Optional[MilvusClient]:
+    """Client for the configured Milvus, or None if it is not configured or unreachable."""
+    global _milvus_down_until
+    url = toolkit.config.get("ckanext.chat.milvus_url", "")
+    if not url:
+        return None
+    if time.monotonic() < _milvus_down_until:
+        return None  # recently failed: do not make every question wait for a timeout
+    try:
+        return MilvusClient(uri=url, timeout=_MILVUS_CONNECT_TIMEOUT)
+    except Exception as exc:
+        _milvus_down_until = time.monotonic() + _MILVUS_RETRY_AFTER
+        log.warning(f"Milvus at {url} is not reachable, document search disabled for now: {str(exc)[:150]}")
+        return None
+
+
+def get_vector_dim(client: Optional[MilvusClient], collection: str) -> Optional[int]:
+    """Vector dimension of the collection, or None if it does not exist (yet)."""
+    if client is None:
+        return None
+    try:
+        info = client.describe_collection(collection_name=collection)
+    except Exception as exc:  # e.g. collection not created yet (fresh Milvus)
+        log.warning(f"Milvus collection '{collection}' not available yet: {str(exc)[:150]}")
+        return None
+    for entry in info.get("fields", []):
+        dim = (entry.get("params") or {}).get("dim")
+        if dim:
+            return dim
+    return None
+
 
 def get_http_session() -> aiohttp.ClientSession:
     """Create an aiohttp session for ONE request.
@@ -240,7 +248,7 @@ def get_http_session() -> aiohttp.ClientSession:
 @dataclass
 class Deps:
     user_id: str
-    milvus_client: MilvusClient = field(default_factory=lambda: milvus_client)
+    milvus_client: Optional[MilvusClient] = field(default_factory=get_milvus_client)
     openai: OpenAIChatModel = field(default_factory=lambda: model)
     embeddings: Union[OAI_Embeddings, str] = field(default=embedding_api)
     mcp_token: Optional[str] = None
@@ -248,7 +256,7 @@ class Deps:
     embedding_model: str = field(default_factory=lambda: embedding_model)
     max_context_length: int = 8192
     collection_name: str = collection_name
-    vector_dim: int = vector_dim
+    vector_dim: Optional[int] = None
     http_session: aiohttp.ClientSession = field(default_factory=get_http_session)
     #file: Optional[TextResource] = None
     # Per-request state to avoid repeating searches that cannot find anything new
@@ -258,6 +266,10 @@ class Deps:
     analyse_runs: dict = field(default_factory=dict)
     # resource_id -> {(start, end)} chunk ranges found by rag_search, used as analyse hints
     slices_by_resource: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        if self.vector_dim is None:
+            self.vector_dim = get_vector_dim(self.milvus_client, self.collection_name)
 
 @dataclass
 class StringSlice:
@@ -1410,6 +1422,9 @@ async def rag_search(
             api_url=ctx.deps.embeddings,
             vector_dim=ctx.deps.vector_dim,
         )
+        if isinstance(query_vectors, dict):  # get_embedding returned an error
+            log.warning(f"rag_search: embedding failed: {str(query_vectors)[:150]}")
+            return "The query could not be embedded (embedding service error). Do not retry."
         num_results = 0
         hits = []
         found_sources = []  # raw source strings already found; later rounds skip them entirely
@@ -1421,16 +1436,20 @@ async def rag_search(
             if num_results >= limit:
                 break
             log.debug(f"{search_query} excluding {len(found_sources)} already found sources")
-            search_res = ctx.deps.milvus_client.search(
-                collection_name=ctx.deps.collection_name,
-                data=query_vectors,
-                search_params={"metric_type": "COSINE", "params": {"level": 1}},
-                limit=6,
-                filter_params={"sources": found_sources} if found_sources else None,
-                filter="source not in {sources}" if found_sources else None,
-                output_fields=list(VectorMeta.__fields__.keys()),
-                consistency_level="Bounded",
-            )
+            try:
+                search_res = ctx.deps.milvus_client.search(
+                    collection_name=ctx.deps.collection_name,
+                    data=query_vectors,
+                    search_params={"metric_type": "COSINE", "params": {"level": 1}},
+                    limit=6,
+                    filter_params={"sources": found_sources} if found_sources else None,
+                    filter="source not in {sources}" if found_sources else None,
+                    output_fields=list(VectorMeta.__fields__.keys()),
+                    consistency_level="Bounded",
+                )
+            except Exception as exc:
+                log.warning(f"rag_search: Milvus search failed: {type(exc).__name__}: {str(exc)[:150]}")
+                return "The vector search failed (Milvus unavailable or collection missing). Do not retry."
             new_hits = []
             round_sources = set()
             if search_res:
@@ -1482,6 +1501,13 @@ async def literature_search(
 ) -> list[str]:
     start_time = datetime.now(timezone.utc)
     log.info(f"literature_search starting: query='{search_question[:100]}...', num_results={num_results}")
+    if not ctx.deps.milvus_client:
+        log.info("literature_search skipped: no vector store available")
+        return json.dumps({
+            "answer": "",
+            "error": ["Document search (vector store) is not available right now, so no search "
+                      "results can be given. Do not retry literature_search."],
+        })
     if ctx.deps.dup_searches >= 2:
         log.info("literature_search skipped: previous searches found nothing new")
         return json.dumps({
