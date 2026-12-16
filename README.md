@@ -172,6 +172,9 @@ Compatibility with CKAN versions:
 | 2.9 and earlier | not tested |
 | 2.10 | yes |
 | 2.11 | yes |
+| 2.12 | yes (developed and tested on 2.12.1) |
+
+Python >= 3.10 is required.
 
 ## Installation
 
@@ -230,7 +233,16 @@ CKANINI__CKANEXT__CHAT__EMBEDDING_MODEL="text-embedding-3-small"
 CKANINI__CKANEXT__CHAT__EMBEDDING_API="https://your-embedding-api"
 ```
 
-Without these, the literature search agent relies on `package_search`.
+Milvus is optional and checked **per request** (nothing connects at startup, so CKAN starts
+even when Milvus is down). If the URL is empty or Milvus is unreachable, `literature_search`
+reports that document search is unavailable and the agents fall back to CKAN's `package_search`
+(`ckan_run`) and `literature_analyse` for a specific document. After a failed connection attempt
+Milvus is not retried for 30 seconds.
+
+The collection name may only contain letters, digits and underscores, and must match the name
+`ckanext-aiembeddings` writes to (it sanitizes and lower-cases `ckanext.aiembeddings.collection_name`).
+The collection is created by `ckanext-aiembeddings` on the first embedding job; until then chat
+works without document search results.
 
 ### All config keys
 
@@ -242,11 +254,12 @@ Without these, the literature search agent relies on `package_search`.
 | `ckanext.chat.model_name` | `gpt-4o-mini` | Model for front_agent, ckan_agent, rag_agent, doc_agent |
 | `ckanext.chat.think_model_name` | | Model for research_agent (falls back to model_name) |
 | `ckanext.chat.api_version` | `2024-06-01` | Azure API version |
-| `ckanext.chat.milvus_url` | | Milvus vector store URL |
+| `ckanext.chat.milvus_url` | | Milvus vector store URL (optional; empty disables document search) |
 | `ckanext.chat.collection_name` | | Milvus collection name |
 | `ckanext.chat.embedding_model` | `text-embedding-3-small` | Embedding model name |
 | `ckanext.chat.embedding_api` | | Embedding API endpoint |
 | `ckanext.chat.ssl_verify` | `true` | Verify SSL certificates for resource downloads |
+| `ckanext.chat.trace_agents` | follows `DEBUG` | Log every agent run, model request and tool call to the console (logfire, local only, nothing is sent out). `true` / `false` forces it |
 | `ckanext.chat.completion_url` | | (legacy) Azure endpoint, use `base_url` instead |
 | `ckanext.chat.api_token` | | (legacy) API key, use `api_key` instead |
 | `ckanext.chat.deployment` | `gpt-4o-mini` | (legacy) Model name, use `model_name` instead |
