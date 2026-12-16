@@ -810,44 +810,32 @@ async def fuzzy_search_early_cancel(
         # )
         return result
 
-    tasks = []
     chunks = split_text_into_chunks(text, chunk_size, overlap)
-    # Erstelle die Tasks direkt als awaitables
-    tasks = [
-        asyncio.to_thread(_fuzzy_search_sync, pattern, chunk[0], threshold)
-        for chunk in chunks
-    ]
-    for completed_task in asyncio.as_completed(tasks):
-        try:
-            match, start, end = await completed_task
-            if completed_task not in tasks:
+
+    async def _search_chunk(idx: int):
+        # return the chunk index with the result: as_completed() does not yield the
+        # original tasks (on current Python it yields wrapper awaitables), so identity
+        # checks against the task list never match
+        return idx, await asyncio.to_thread(_fuzzy_search_sync, pattern, chunks[idx][0], threshold)
+
+    tasks = [asyncio.ensure_future(_search_chunk(i)) for i in range(len(chunks))]
+    best = None  # earliest match in the document, so the result is deterministic
+    try:
+        for completed in asyncio.as_completed(tasks):
+            try:
+                chunk_idx, (match, start, end) = await completed
+            except asyncio.CancelledError:
+                continue
+            except Exception as e:
+                log.error(f"Error while processing fuzzy_search_early_cancel task:  {str(e)}")
                 continue
             if start >= 0:
-                #log.debug(f"Completed task: {completed_task}")
-                # Finde den Index des abgeschlossenen Tasks in der ursprünglichen Zuordnung
-                chunk_idx = tasks.index(completed_task)
                 abs_start = chunks[chunk_idx][1] + start
                 abs_end = chunks[chunk_idx][1] + end
-                duration = time.perf_counter() - start_time
-                # log.debug(
-                #     f"Tried to match: '{pattern}' - found: {match} at {abs_start}-{abs_end} - took {duration:.4f} seconds"
-                # )
-
-                # Cancel all other tasks
-                for t in tasks:
-                    if not t.done():
-                        t.cancel()
-                return match, abs_start, abs_end
-
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            log.error(
-                f"Error while processing fuzzy_search_early_cancel task:  {str(e)}"
-            )
-
-    duration = time.perf_counter() - start_time
-    # log.debug(
-    #     f"Tried to match: '{pattern}' - no match found - took {duration:.4f} seconds"
-    # )
-    return "", -1, -1
+                if best is None or abs_start < best[1]:
+                    best = (match, abs_start, abs_end)
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+    return best if best is not None else ("", -1, -1)

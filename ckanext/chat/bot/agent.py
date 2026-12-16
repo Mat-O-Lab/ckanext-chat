@@ -1265,6 +1265,9 @@ async def get_text_slice(ctx: RunContext[TextResource], offset: int, length: int
     return ctx.deps.extract_substring(offset=offset, length=length)
 
 
+MAX_PRECISE_SLICE_CHARS = 4000  # a cited passage should stay narrow
+
+
 @doc_agent.tool
 async def precise_text_slice(
     ctx: RunContext[TextResource],
@@ -1291,51 +1294,36 @@ async def precise_text_slice(
         return "No file loaded in Deps"
 
     text = ctx.deps.text
-    offset = 0  # TextResource doesn't have an offset; use 0
-    slice_length = ctx.deps.length
-    
+
+    def _as_slice(start: int, end: int) -> TextSlice:
+        """Narrow passage as a TextSlice: its own highlight URL (start/end), capped length."""
+        end = min(end, start + MAX_PRECISE_SLICE_CHARS, len(text))
+        return ctx.deps.extract_substring(offset=start, length=end - start)
+
     # Try exact match first
     lower_text = text.lower()
-    lower_start_str = start_str.lower()
-    start_idx = lower_text.find(lower_start_str)
+    start_idx = lower_text.find(start_str.lower())
     if start_idx != -1:
         start_end_idx = start_idx + len(start_str)
-        tail = text[start_end_idx:]
-        lower_tail = tail.lower()
-        lower_end_str = end_str.lower()
-        rel_end_idx = lower_tail.find(lower_end_str)
+        rel_end_idx = lower_text[start_end_idx:].find(end_str.lower())
         if rel_end_idx != -1:
-            abs_end_idx = start_end_idx + rel_end_idx + len(end_str)
-            # log.debug(
-            #     f"Exact match found for '{start_str}...{end_str}' at {start_idx}, end at {abs_end_idx}"
-            # )
-            return (offset + start_idx, offset + abs_end_idx)
+            return _as_slice(start_idx, start_end_idx + rel_end_idx + len(end_str))
 
     # Fall back to fuzzy search
     start_match, start_idx, start_end_idx = await fuzzy_search_early_cancel(
         start_str, text, threshold
     )
     if start_idx < 0:
-        #log.debug(f"Tried to start pattern: '{start_str}' - but didn't find a match")
         return f"Start string not found: '{start_str}'"
 
-    tail = text[start_end_idx:]
     end_match, rel_end_idx, rel_end_idx_end = await fuzzy_search_early_cancel(
-        end_str, tail, threshold
+        end_str, text[start_end_idx:], threshold
     )
     if rel_end_idx < 0:
-        #log.debug(f"Tried to end pattern: '{end_str}' - returning default span")
-        return (offset + start_idx, offset + slice_length)
+        # end not found: return a bounded passage from the start, not the rest of the document
+        return _as_slice(start_idx, start_idx + MAX_PRECISE_SLICE_CHARS)
 
-    abs_end_idx = start_end_idx + rel_end_idx_end
-    # log.debug(
-    #     f"Fuzzy match found for '{start_str}...{end_str}' at {start_idx}, end at {abs_end_idx}"
-    # )
-    start,end=offset + start_idx, offset + abs_end_idx
-    position=float(end) / float(len(text))
-    text_slice=TextSlice(url=ctx.deps.url,text=text[start:end],doc_position=position)
-    log.debug(f"found: {text_slice}")
-    return text_slice
+    return _as_slice(start_idx, start_end_idx + rel_end_idx_end)
 
 
 
